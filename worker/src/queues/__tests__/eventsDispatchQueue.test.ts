@@ -1,12 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { type Job } from "bullmq";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { SpanStatusCode, trace } from "@opentelemetry/api";
 import { tracing } from "@opentelemetry/sdk-node";
 import {
+  assembleSessionTranscript,
   getEventsDispatchEventStream,
   getEventsDispatchSessionEventStream,
   QueueJobs,
+  recordDistribution,
   recordIncrement,
   redis,
   TRANSCRIPT_MAX_CHARACTERS,
@@ -55,6 +65,7 @@ vi.mock("@langfuse/shared/src/server", async (importOriginal) => {
     }),
     getEventsDispatchEventStream: vi.fn(),
     getEventsDispatchSessionEventStream: vi.fn(),
+    assembleSessionTranscript: vi.fn(original.assembleSessionTranscript),
     recordIncrement: vi.fn(),
     recordDistribution: vi.fn(),
     createTranscriptStorage: () => inputStorage,
@@ -477,6 +488,76 @@ describe("events dispatch consumer", () => {
     await expect(eventsDispatchQueueProcessor(sessionJob([]))).rejects.toThrow(
       "sessions",
     );
+  });
+
+  it("records each session's streamed size and assembly time, and the read time without assembly", async () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const crowdedRows = sessionDispatchConfig.maxSessionRows + 1;
+    mockSessionReads(["first", "crowded", "oversized"], {
+      crowded: crowdedRows,
+    });
+    const rows = vi
+      .mocked(getEventsDispatchSessionEventStream)
+      .getMockImplementation()!;
+    let firstBytes = 0;
+    vi.mocked(getEventsDispatchSessionEventStream).mockImplementation(
+      async function* (sessions) {
+        for await (const row of rows(sessions)) {
+          vi.advanceTimersByTime(1);
+          // Lets a session that already ended assemble while the read is open.
+          await new Promise((resolve) => setImmediate(resolve));
+          const input =
+            row.session_id === "oversized"
+              ? "x".repeat(TRANSCRIPT_MAX_CHARACTERS + 1)
+              : row.input;
+          if (row.session_id === "first")
+            firstBytes = Buffer.byteLength(input) + "search{}".length;
+          yield { ...row, input, tool_definitions: { search: "{}" } };
+        }
+      },
+    );
+    const assemble = vi
+      .mocked(assembleSessionTranscript)
+      .getMockImplementation()!;
+    for (let session = 0; session < 2; session++)
+      vi.mocked(assembleSessionTranscript).mockImplementationOnce((...args) => {
+        vi.advanceTimersByTime(40);
+        return assemble(...args);
+      });
+
+    await eventsDispatchQueueProcessor(
+      sessionJob(["first", "crowded", "oversized"]),
+    );
+
+    const values = (metric: string, tags?: Record<string, string>) =>
+      vi
+        .mocked(recordDistribution)
+        .mock.calls.filter(
+          ([name, , callTags]) =>
+            name === `langfuse.session_dispatch.${metric}` &&
+            JSON.stringify(callTags) === JSON.stringify(tags),
+        )
+        .map(([, value]) => value);
+    expect(values("observations")).toEqual([1, crowdedRows, 1]);
+    const sessionBytes = values("payload_bytes", { scope: "session" });
+    expect(sessionBytes[0]).toBe(firstBytes);
+    expect(sessionBytes[1]).toBeGreaterThan(crowdedRows * "search{}".length);
+    expect(values("payload_bytes", { scope: "job" })).toEqual([
+      sessionBytes.reduce((sum, bytes) => sum! + bytes!, 0),
+    ]);
+    expect(values("assembly_duration_ms")).toEqual([40, 40]);
+    // One millisecond per row; the first session's assembly ran inside the read.
+    expect(values("read_duration_ms", { query: "payload" })).toEqual([
+      crowdedRows + 2,
+    ]);
+    // An oversized transcript is measured although nothing is stored for it.
+    expect(inputStorage.put).toHaveBeenCalledTimes(1);
+    const characters = values("transcript_json_characters");
+    expect(characters).toHaveLength(2);
+    expect(characters[1]).toBeGreaterThan(TRANSCRIPT_MAX_CHARACTERS);
   });
 
   it("returns sessions whose transcript store or eval enqueue failed to Redis with backoff", async () => {

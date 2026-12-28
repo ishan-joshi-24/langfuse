@@ -18,7 +18,10 @@ import {
   REDIS_BATCH_SIZE,
   RESTORE_RECORDING_SCRIPT,
 } from "../readiness";
-import { toTraceEventObservation } from "../trace/events";
+import {
+  toTraceEventObservation,
+  traceEventPayloadBytes,
+} from "../trace/events";
 import { sessionDispatchConfig } from "./config";
 import { sessionMaps } from "./recording";
 import {
@@ -60,6 +63,17 @@ const inputStorage = createTranscriptStorage();
 
 const sessionKey = (projectId: string, sessionId: string) =>
   JSON.stringify([projectId, sessionId]);
+
+/** Payload size of a row plus its tool columns, which the Redis estimate also counts. */
+const sessionEventPayloadBytes = (row: EventsDispatchEventRow) =>
+  [
+    ...Object.entries(row.tool_definitions).flat(),
+    ...row.tool_calls,
+    ...row.tool_call_names,
+  ].reduce(
+    (bytes, value) => bytes + Buffer.byteLength(value),
+    traceEventPayloadBytes(row),
+  );
 
 /** Keeps sessions with an active recorded rule; the rest end here, before ClickHouse. */
 async function selectSessions(sessions: DispatchSession[]) {
@@ -118,6 +132,7 @@ async function selectSessions(sessions: DispatchSession[]) {
 function dispatchSession(
   { session, assignments }: ReadableSession,
   rows: EventsDispatchEventRow[],
+  onAssembled: (durationMs: number) => void,
 ): Promise<SessionOutcome> {
   const { projectId, sessionId, revision } = session;
   const allRuleIds = [
@@ -147,10 +162,22 @@ function dispatchSession(
       const reference = { projectId, sessionId, revision };
       let stored;
       try {
+        const assemblyStartedAt = performance.now();
         const assembled = assembleSessionTranscript(
           { sessionId, timestamp: new Date(session.minStart) },
           rows.map(toTraceEventObservation),
         );
+        const assemblyMs = performance.now() - assemblyStartedAt;
+        onAssembled(assemblyMs);
+        recordDistribution(
+          "langfuse.session_dispatch.assembly_duration_ms",
+          assemblyMs,
+        );
+        if (assembled.jsonLength !== undefined)
+          recordDistribution(
+            "langfuse.session_dispatch.transcript_json_characters",
+            assembled.jsonLength,
+          );
         if (assembled.unavailableReason === "no_messages")
           return finish({ outcome: "skipped", reason: "no_messages" });
         if (assembled.unavailableReason !== null)
@@ -175,10 +202,6 @@ function dispatchSession(
           retryRuleIds: allRuleIds,
         });
       }
-      recordDistribution(
-        "langfuse.session_dispatch.transcript_json_characters",
-        stored.jsonLength,
-      );
       if (stored.outcome === "too_large")
         return finish({
           outcome: "too_large",
@@ -225,19 +248,34 @@ async function readSessions(
     ]),
   );
   const tasks: Promise<void>[] = [];
+  let jobPayloadBytes = 0;
+  let assemblyMs = 0;
   const start = (
     key: string,
     rows: EventsDispatchEventRow[],
-    overflowed: boolean,
+    observationCount: number,
+    payloadBytes: number,
   ) => {
     const entry = unstarted.get(key)!;
     unstarted.delete(key);
-    if (overflowed) {
+    jobPayloadBytes += payloadBytes;
+    recordDistribution(
+      "langfuse.session_dispatch.observations",
+      observationCount,
+    );
+    recordDistribution(
+      "langfuse.session_dispatch.payload_bytes",
+      payloadBytes,
+      { scope: "session" },
+    );
+    if (observationCount > sessionDispatchConfig.maxSessionRows) {
       outcomes.push({ outcome: "too_large", reason: "too_many_observations" });
       return;
     }
     tasks.push(
-      dispatchSession(entry, rows).then((result) => {
+      dispatchSession(entry, rows, (durationMs) => {
+        assemblyMs += durationMs;
+      }).then((result) => {
         outcomes.push(result);
       }),
     );
@@ -247,7 +285,8 @@ async function readSessions(
   try {
     let current: EventsDispatchEventRow[] = [];
     let currentKey: string | undefined;
-    let overflowed = false;
+    let observationCount = 0;
+    let payloadBytes = 0;
     for await (const row of getEventsDispatchSessionEventStream(
       entries.map(({ session }) => session),
       {
@@ -257,26 +296,32 @@ async function readSessions(
     )) {
       const key = sessionKey(row.project_id, row.session_id);
       if (currentKey !== undefined && key !== currentKey) {
-        start(currentKey, current, overflowed);
+        start(currentKey, current, observationCount, payloadBytes);
         current = [];
-        overflowed = false;
+        observationCount = 0;
+        payloadBytes = 0;
       }
       currentKey = key;
-      if (overflowed) continue;
-      current.push(row);
-      // The read cannot skip one session, so the rest of its rows stream past uncollected.
-      if (current.length > sessionDispatchConfig.maxSessionRows) {
-        current = [];
-        overflowed = true;
-      }
+      observationCount++;
+      payloadBytes += sessionEventPayloadBytes(row);
+      // The read cannot skip one session, so rows past the limit are counted but not collected.
+      if (observationCount > sessionDispatchConfig.maxSessionRows) current = [];
+      else current.push(row);
     }
     // Reaching EOF completes the last session; a failed stream must not dispatch it.
-    if (currentKey !== undefined) start(currentKey, current, overflowed);
+    if (currentKey !== undefined)
+      start(currentKey, current, observationCount, payloadBytes);
     failed = false;
+    recordDistribution(
+      "langfuse.session_dispatch.payload_bytes",
+      jobPayloadBytes,
+      { scope: "job" },
+    );
   } finally {
+    // Sessions assembled between rows blocked the read; the last one assembles after it.
     recordDistribution(
       "langfuse.session_dispatch.read_duration_ms",
-      performance.now() - startedAt,
+      performance.now() - startedAt - assemblyMs,
       { query: "payload" },
     );
     if (failed)
